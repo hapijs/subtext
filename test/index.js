@@ -1,5 +1,6 @@
 'use strict';
 
+const Crypto = require('crypto');
 const Fs = require('fs');
 const Fsp = require('fs/promises');
 const Http = require('http');
@@ -566,6 +567,130 @@ describe('parse()', () => {
         const { payload } = await Subtext.parse(request, tap, { parse: 'gunzip', output: 'stream' });
         const err = await expect(Wreck.read(payload)).to.reject('Invalid compressed payload');
         expect(err.output.statusCode).to.equal(400);
+    });
+
+    it('does not crash on a malformed zipped multipart payload when multipart is disabled', async () => {
+
+        for (const [encoding, body] of [['gzip', 'not compressed'], ['deflate', 'not compressed'], ['gzip', '']]) {
+            const request = Wreck.toReadableStream(body);
+            request.headers = {
+                'content-encoding': encoding,
+                'content-type': 'multipart/form-data; boundary=AaBb'
+            };
+
+            const piped = internals.piped(request);
+            const err = await expect(Subtext.parse(request, null, { parse: true, output: 'data', multipart: false })).to.reject('Unsupported Media Type');
+            expect(err.output.statusCode).to.equal(415);
+
+            internals.drain(request);
+            await internals.closed(piped[0]);
+        }
+    });
+
+    it('errors on a failed parse with a custom decoder without destroy()', async () => {
+
+        const decoder = () => {
+
+            const stream = new Stream.Stream();
+            stream.writable = true;
+            stream.write = (chunk) => stream.emit('data', chunk);
+            stream.end = () => stream.emit('end');
+            return stream;
+        };
+
+        const request = Wreck.toReadableStream('{"a":');
+        request.headers = {
+            'content-encoding': 'x-legacy',
+            'content-type': 'application/json'
+        };
+
+        await expect(Subtext.parse(request, null, { parse: true, output: 'data', decoders: { 'x-legacy': decoder } })).to.reject('Invalid request payload JSON format');
+    });
+
+    it('does not crash on a malformed zipped multipart payload when multipart is disabled (with tap)', async () => {
+
+        const request = Wreck.toReadableStream('not compressed');
+        request.headers = {
+            'content-encoding': 'gzip',
+            'content-type': 'multipart/form-data; boundary=AaBb'
+        };
+
+        const piped = internals.piped(request);
+        await expect(Subtext.parse(request, new Stream.PassThrough(), { parse: true, output: 'data', multipart: false })).to.reject('Unsupported Media Type');
+
+        internals.drain(request);
+        await internals.closed(piped[0]);
+    });
+
+    it('does not crash when the request errors after a failed parse (with tap)', async () => {
+
+        const request = new Stream.PassThrough();
+        request.headers = {
+            'content-type': 'multipart/form-data; boundary=AaBb'
+        };
+
+        request.write('--AaBb\r\n');
+        await expect(Subtext.parse(request, new Stream.PassThrough(), { parse: true, output: 'data', multipart: false })).to.reject('Unsupported Media Type');
+
+        internals.drain(request);
+        const closed = new Promise((resolve) => request.once('close', resolve));
+        request.destroy(new Error('aborted'));
+        await closed;
+    });
+
+    it('does not crash on a malformed zipped payload left unread as stream', async () => {
+
+        for (const parse of [true, 'gunzip']) {
+            for (const tap of [null, new Stream.PassThrough()]) {
+                const request = Wreck.toReadableStream('not compressed');
+                request.headers = {
+                    'content-encoding': 'gzip',
+                    'content-type': 'application/json'
+                };
+
+                const piped = internals.piped(request);
+                await Subtext.parse(request, tap, { parse, output: 'stream' });
+                await internals.closed(piped[0]);
+            }
+        }
+    });
+
+    it('stops decoding the payload once the parse failed', async (flags) => {
+
+        const uploads = await internals.uploads(flags);
+        const compressed = Zlib.gzipSync(Crypto.randomBytes(1024 * 1024));          // Random data does not compress
+
+        const failures = [
+            { options: { parse: true, output: 'data', multipart: false }, type: 'multipart/form-data; boundary=AaBb', message: 'Unsupported Media Type' },
+            { options: { parse: true, output: 'data', timeout: 1 }, type: 'application/json', message: 'Request Time-out' },
+            { options: { parse: true, output: 'file', maxBytes: 10, uploads }, type: 'application/json', message: 'Payload content length greater than maximum allowed: 10' },
+            { options: { parse: 'gunzip', output: 'file', maxBytes: 10, uploads }, type: 'application/json', message: 'Payload content length greater than maximum allowed: 10' },
+            { options: { parse: true, output: 'data', multipart: false }, type: 'multipart/form-data; boundary=AaBb', message: 'Unsupported Media Type', encoding: 'identity', tap: new Stream.PassThrough() }
+        ];
+
+        for (const { options, type, message, encoding = 'gzip', tap = null } of failures) {
+            const request = new Stream.PassThrough();
+            request.headers = {
+                'content-encoding': encoding,
+                'content-type': type
+            };
+
+            const piped = internals.piped(request);
+            request.write(compressed.subarray(0, 1024));
+            await expect(Subtext.parse(request, tap, options)).to.reject(message);
+            expect(piped[0].destroyed).to.equal(!tap);
+
+            internals.drain(request);
+            for (let i = 1024; i < compressed.length; i += 1024) {
+                request.write(compressed.subarray(i, i + 1024));
+            }
+
+            const ended = new Promise((resolve) => request.once('end', resolve));
+            request.end();
+            await ended;
+
+            expect(piped[0].writableLength).to.be.below(64 * 1024);
+        }
     });
 
     it('parses a gzipped payload', async () => {
@@ -1659,6 +1784,42 @@ internals.multipartRequest = function () {
 internals.filePart = function (name, size = 300) {
 
     return `--AaBb\r\nContent-Disposition: form-data; name="${name}"; filename="${name}.txt"\r\nContent-Type: text/plain\r\n\r\n${'A'.repeat(size)}\r\n`;
+};
+
+
+internals.piped = function (request) {
+
+    // Record each stream that receives the request data: the content decoder, or the tap if there is no decoder
+
+    const piped = [];
+    const pipe = request.pipe;
+    request.pipe = function (destination, ...args) {
+
+        piped.push(destination);
+        return pipe.call(this, destination, ...args);
+    };
+
+    return piped;
+};
+
+
+internals.drain = function (request) {
+
+    // Read the remaining request data after the parse fails, as hapi does
+
+    request.on('error', Hoek.ignore);
+    request.on('readable', () => {
+
+        while (request.read()) { }
+    });
+};
+
+
+internals.closed = function (stream) {
+
+    // An error without a listener throws before the 'close' event. Thus, the test fails and does not resolve.
+
+    return new Promise((resolve) => stream.once('close', resolve));
 };
 
 
