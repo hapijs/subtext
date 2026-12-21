@@ -1083,7 +1083,7 @@ describe('parse()', () => {
         await expect(Subtext.parse(request, null, { parse: true, output: 'file', uploads: '/no/such/folder/a/b/c' })).to.reject(/no.such.folder/);
     });
 
-    it('cleans-up written files on error', { retry: true }, async (flags) => {
+    it('cleans-up written files on error', { timeout: 5000 }, async (flags) => {
 
         const body =
             '--AaB03x\r\n' +
@@ -1109,14 +1109,18 @@ describe('parse()', () => {
         flags.onCleanup = () => Object.assign(Fs, { createWriteStream: orig });
 
         const files = [];
+        const closed = [];
         Fs.createWriteStream = (file, ...args) => {
 
             files.push(file);
             const stream = orig(file, ...args);
+            closed.push(new Promise((resolve) => stream.once('close', resolve)));
 
             if (files.length === 2) {
-                // Fail one of the files, for coverage
-                process.nextTick(() => stream.destroy(new Error('Oops!')));
+                // Fail one of the files once opened, for coverage, a real file can't fail before its open settles,
+                // and destroying it earlier lets the pending open create the file after our unlink
+
+                stream.once('open', () => stream.destroy(new Error('Oops!')));
             }
 
             return stream;
@@ -1126,8 +1130,11 @@ describe('parse()', () => {
 
         expect(files.length).to.equal(3);
 
+        // The cleanup runs after the rejection, a file being opened can only be removed once closed
+
+        await Promise.all(closed);
         for (const file of files) {
-            for (let i = 0; i < 100 && Fs.existsSync(file); ++i) {            // The cleanup runs after the rejection, give slow file systems up to 1s
+            for (let i = 0; i < 300 && Fs.existsSync(file); ++i) {
                 await Hoek.wait(10);
             }
 
@@ -1477,7 +1484,7 @@ describe('parse()', () => {
         expect(err.output.statusCode).to.equal(408);
     });
 
-    it('cleans-up written files when a multipart payload times out', async (flags) => {
+    it('cleans-up written files when a multipart payload times out', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
         const request = internals.multipartRequest();
@@ -1490,12 +1497,12 @@ describe('parse()', () => {
         expect(err.output.statusCode).to.equal(408);
 
         request.end(internals.filePart('doc2') + '--AaBb--\r\n');
-        await Hoek.wait(100);
+        await Hoek.wait(100);                                   // Let the late parts arrive
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
-    it('cleans-up written files when a multipart payload times out and the request never ends', async (flags) => {
+    it('cleans-up written files when a multipart payload times out and the request never ends', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
         const request = internals.multipartRequest();
@@ -1506,12 +1513,11 @@ describe('parse()', () => {
         const err = await expect(Subtext.parse(request, null, { parse: true, output: 'data', timeout: 50, multipart: { output: 'file' }, uploads })).to.reject('Request Time-out');
         expect(err.output.statusCode).to.equal(408);
 
-        await Hoek.wait(100);
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
-    it('cleans-up written files when the client disconnects before a multipart payload times out', async (flags) => {
+    it('cleans-up written files when the client disconnects before a multipart payload times out', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
 
@@ -1547,7 +1553,7 @@ describe('parse()', () => {
         await expect(parse).to.reject('Invalid multipart payload format');
         await Hoek.wait(200);                                   // Past the timeout
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
     it('does not crash when a multipart payload times out after a file failed to be written', async () => {
@@ -1560,7 +1566,7 @@ describe('parse()', () => {
         await Hoek.wait(50);
     });
 
-    it('cleans-up written files when a multipart payload goes over maxBytes with a file being written', async (flags) => {
+    it('cleans-up written files when a multipart payload goes over maxBytes with a file being written', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
         const request = internals.multipartRequest();
@@ -1573,12 +1579,11 @@ describe('parse()', () => {
         request.write(internals.filePart('doc3', 600));
 
         await expect(parse).to.reject('Invalid multipart payload format');
-        await Hoek.wait(50);
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
-    it('cleans-up written files when a multipart payload goes over maxParts', async (flags) => {
+    it('cleans-up written files when a multipart payload goes over maxParts', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
         const request = internals.multipartRequest();
@@ -1591,12 +1596,11 @@ describe('parse()', () => {
         request.end(internals.filePart('doc3') + '--AaBb--\r\n');
 
         await expect(parse).to.reject('Invalid multipart payload format');
-        await Hoek.wait(50);
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
-    it('cleans-up written files when a multipart payload times out and the body ends without its closing boundary', async (flags) => {
+    it('cleans-up written files when a multipart payload times out and the body ends without its closing boundary', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
         const request = internals.multipartRequest();
@@ -1608,12 +1612,12 @@ describe('parse()', () => {
         await expect(parse).to.reject('Request Time-out');
 
         request.end();
-        await Hoek.wait(50);
+        await Hoek.wait(50);                                    // Let the parser fail on the truncated body
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
-    it('cleans-up written files when another file fails to be written', async (flags) => {
+    it('cleans-up written files when another file fails to be written', { timeout: 5000 }, async (flags) => {
 
         const uploads = await internals.uploads(flags);
         const uniqueFilename = File.uniqueFilename;
@@ -1631,9 +1635,8 @@ describe('parse()', () => {
 
         const err = await expect(Subtext.parse(request, null, { parse: true, output: 'data', multipart: { output: 'file' }, uploads })).to.reject();
         expect(err.code).to.equal('ENOENT');
-        await Hoek.wait(50);
 
-        expect(await Fsp.readdir(uploads)).to.equal([]);
+        expect(await internals.emptied(uploads)).to.equal([]);
     });
 
     it('errors if the payload size exceeds the byte limit', async () => {
@@ -1760,6 +1763,20 @@ describe('parse()', () => {
         }
     });
 });
+
+
+// The cleanup runs after the rejection, give slow file systems (Windows CI) up to 3s to remove the files
+
+internals.emptied = async function (path) {
+
+    let files = await Fsp.readdir(path);
+    for (let i = 0; i < 300 && files.length; ++i) {
+        await Hoek.wait(10);
+        files = await Fsp.readdir(path);
+    }
+
+    return files;
+};
 
 
 internals.uploads = async function (flags) {
